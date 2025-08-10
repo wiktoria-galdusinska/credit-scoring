@@ -1,0 +1,999 @@
+---
+title: "Scoring kredytowy"
+author:
+  - Wiktoria Gałdusińska
+fontsize: 10pt
+date: \today
+header-includes:
+   - \usepackage{polski}
+   - \usepackage[utf8]{inputenc}
+   - \usepackage{graphicx}
+   - \usepackage{float}
+   - \usepackage{verbatim}
+   - \usepackage{subfig}
+   - \usepackage{multicol}
+output: 
+  bookdown::pdf_document2: 
+    number_sections: false
+    toc: true
+    extra_dependencies:
+    - "float"
+---
+
+```{r setup, include=FALSE} 
+knitr::opts_chunk$set(echo = FALSE, eval = TRUE)
+knitr::opts_chunk$set(warning = FALSE, message = FALSE, comment = "")
+knitr::opts_chunk$set(fig.height = 3.75, fig.pos = "H", out.extra = "")
+```
+
+```{r packages}
+library(xtable)
+library(ggplot2)
+library(scorecard)
+library(rsample)
+library(gridExtra)
+library(dplyr)
+library(pROC)
+```
+
+# Wstęp
+
+W sprawozdaniu skupimy się na zagadnieniu scoringu kredytowego metodami statystycznymi i związanej z nim klasyfikacji. W oparciu o dane dotyczące klientów banku, zbadamy istotne cechy wpływające na zdolność kredytową klienta. Zbadamy także metody pozwalające na ocenę jakości klasyfikatorów oraz kryteria wyboru optymalnych hiperparametrów.
+
+\newpage
+
+# Analiza opisowa danych
+
+```{r load-data}
+set.seed(271)
+dane <- germancredit
+# sum(is.na(dane)) # Sprawdzamy, czy występują braki w danych
+# str(dane) # Struktura danych
+liczba.cech <- ncol(dane)-1
+```
+
+Zbiór `German Credit Data` zawiera `r nrow(germancredit)` obserwacji na temat klientów banku. Charakterystyki klientów zapisane są przy pomocy `r liczba.cech` zmiennych, na podstawie których chcemy określić wartość zmiennej binarnej `creditability`, która informuje o tym, czy klient jest klientem dobrym, tzn. czy spłaca raty kredytu terminowo, czy jest klientem złym. Poniżej przedstawimy opis zmiennych objaśniających, charakteryzujących klienta, zawartych w danych. Występujący w danych skrót DM oznacza markę niemiecką (ówczesna waluta obowiązująca w Niemczech).
+
+Każda ze zmiennych objaśniających będzie opisana następująco: `nazwa zmiennej` (typ zmiennej [factor, numeric, character]) -- opis zmiennej.
+
+* `status.of.existing.checking.account` (factor, 4 poziomy) -- kwota na rachunku bieżącym,
+
+* `duration.in.month` (numeric) -- czas trwania kredytu w miesiącach,
+
+* `credit.history` (factor, 5 poziomów) -- historia kredytowa,
+
+* `purpose` (character) -- cel, na który brany jest kredyt,
+
+* `credit.amount` (numeric) -- kwota kredytu,
+
+* `savings.accout.and.bonds` (factor, 5 poziomów) -- kwota na rachunku oszczędnościowym oraz w papierach wartościowych,
+
+* `present.employment.since` (factor, 5 poziomów) -- staż w aktualnej pracy,
+
+* `installment.rate.in.percentage.of.disposable.income` (numeric) -- rata kredytu wyrażona jako procent dochodu do dyspozycji,
+
+* `personal.status.and.sex` (factor, 5 poziomów) -- płeć oraz status matrymonialny,
+
+* `other.debtors.or.guarantors` (factor, 3 poziomy) -- czy klient bierze kredyt samemu, czy z kimś, czy w roli poręczyciela,
+
+* `present.residence.since` (numeric) -- czas zamieszkania w aktualnym miejscu w latach,
+
+* `property` (factor, 4 poziomy) -- własność klienta (czy posiada nieruchomości, samochód itp.),
+
+* `age.in.years` (numeric) -- wiek w latach,
+
+* `other.installment.plans` (factor, 3 poziomy) -- inni wierzyciele klienta,
+
+* `housing` (factor, 3 poziomy) -- czy klient wynajmuje obecne miejsce zamieszkania, czy jest jego właścicielem, czy nie ponosi kosztów zamieszkania,
+
+* `number.of.existing.credits.at.this.bank` (numeric) -- liczba aktualnych kredytów w tym banku,
+
+* `job` (factor, 4 poziomy) -- czy klient posiada zatrudnienie oraz czy jest on wykwalifikowany/urzędnikiem/samozatrudniony, 
+
+* `number.of.people.being.liable.to.provide.maintenance.for` (numeric) -- liczba osób na utrzymaniu klienta,
+
+* `telephone` (factor, 2 poziomy) -- informacja o posiadaniu numeru telefonu,
+
+* `foreign.worker` (factor, 2 poziomy) -- czy klient jest pracownikiem zagranicznym.
+
+Zmienną objaśnianą jest `creditability`. Jest to zmienna binarna przyjmująca wartości `good` -- w przypadku "dobrych" klientów -- oraz `bad` -- w przypadku "złych" klientów.
+
+W zbiorze nie występują braki danych. Zmienna `purpose` jest typu character, więc aby umożliwić jej analizę, zamienimy jej typ na factor o 11 poziomach. W przypadku zmiennej `personal.status.and.sex` zauważamy niewykorzystywany poziom `female: single`, zatem usuwamy go.
+
+```{r data-manipulation}
+# lapply(dane, summary) - Stworzymy funkcję do tworzenia podsumowania dla każdej ze zmiennych
+dane$purpose <- as.factor(dane$purpose) # Zmieniamy typ zmiennej na factor
+dane <- droplevels(dane) # Usuwamy niewykorzystywane poziomy
+attach(dane)
+```
+
+# Podział danych
+
+Przy pomocy funkcji `initial_split()` z pakietu `rsample` dzielimy dane na zbiór uczący, stanowiący 80% obserwacji, oraz testowy złożony z pozostałych 20%. Zbiór uczący będzie wykorzystywany do budowania i trenowania modeli scoringowych, których skuteczność zostanie sprawdzona na zbiorze testowym.
+
+```{r data-split}
+podzial <- initial_split(data = dane, prop = 0.8)
+train <- training(podzial)
+test <- testing(podzial)
+```
+
+# Wybór modelu regresji logistycznej
+
+Dopasujemy modele regresji logistycznej. Są to modele postaci
+\begin{equation}\label{logreg}
+  \log \frac{p(\mathbf{x})}{1 - p(\mathbf{x})} = \beta^T\mathbf{x},
+\end{equation}
+gdzie $p(\mathbf{x})$ oznacza prawdopodobieństwo, że klient o charakterystyce $\mathbf{x}$ jest "dobrym" klientem.
+
+Regułą klasyfikacyjną, lub w skrócie klasyfikatorem, nazwiemy funkcję
+\begin{equation}\label{regklas}
+  d(\mathbf{x}) =
+    \begin{cases}
+      1, & \text{gdy $p(\mathbf{x}) > c$}\\
+      0, & \text{gdy $p(\mathbf{x}) \leq c$}
+    \end{cases}       
+\end{equation}
+gdzie $c$ jest ustaloną liczbą (nazywaną progiem lub wartością progową) z przedziału $[0, 1]$. Na początku przyjmiemy $c=\frac12$.
+
+Z postaci modelu opisanego równaniem \eqref{logreg} wprost wynika postać estymatora prawdopodobieństwa sukcesu:
+\begin{equation*}
+  p(\mathbf{x}) = \frac{1}{1 + \exp\left(-\beta^T\mathbf{x}\right)}.
+\end{equation*}
+
+Dzięki temu, że wyrażenie po prawej stronie równania zawsze przyjmuje wartości z przedziału $[0, 1]$, estymator prawdopodobieństwa sukcesu $p(\mathbf{x})$ jest sensowny. Regresja logistyczna nie jest jedynym modelem zapewniającym tę własność (rozważa się również np. modele regresji probitowej, log-log, complementary log-log), ale jest popularnym i łatwo interpretowalnym modelem, dobrze sprawdzającym się przy zagadnieniach klasyfikacji. Przyjrzymy się teraz kryteriom pozwalającym zidentyfikować cechy istotnie wpływające na $p(\mathbf{x})$.
+
+## Wybór zmiennych w oparciu o kryteria informacycjne
+
+Staranny wybór zmiennych objaśniających pozwala na stworzenie bardziej efektywnego, dokładnego i łatwiej interpretowalnego klasyfikatora. Dzięki uwzględnianiu jedynie istotnych zmiennych, model lepiej dobierze parametry cech najbardziej wpływających na wynik, a także zmniejszy się ryzyko przeuczenia i fałszowania wyniku przez błędy pomiarowe.
+
+Wyboru zmiennych do modeli regresji logistycznej dokonamy wykorzystując funkcję `step()` z pakietu `stats`. W tym celu wykorzystamy trzy metody krokowe, które wskażą model minimalizujący wybrane kryterium informacyjne. Przyjmując $k=2$ w funkcji `step()` model zostaje wybrany za pomocą kryterium AIC, zaś przy $k=\ln(n)$, gdzie $n$ to liczba obserwacji w danych, otrzymujemy model wybrany przy pomocy kryterium BIC.
+\begin{itemize}
+\item Metoda krokowa "forward"
+\begin{enumerate}
+\item Przy pomocy funkcji \texttt{glm()} tworzymy model regresji logistycznej zawierający jedynie stałą.
+\item Dodajemy kolejne zmienne objaśniające do momentu, aż dodanie jakiejkolwiek następnej zmiennej nie zmniejszy wartości kryterium. 
+\end{enumerate}
+\item Metoda krokowa "backward"
+\begin{enumerate}
+\item Przy pomocy funkcji \texttt{glm()} tworzymy model pełny, zawierający wszystkie zmienne objaśniające.
+\item Usuwamy kolejne zmienne objaśniające, których usunięcie najmniej pogarsza dopasowanie modelu tak długo, jak powoduje to spadek wartości kryterium informacyjnego.
+\end{enumerate}
+\item Metoda krokowa "both"
+\begin{enumerate}
+\item Przy pomocy funkcji \texttt{glm()} tworzymy model regresji logistycznej zawierający jedynie stałą.
+\item W każdym kroku usuwamy lub dodajemy zmienne objaśniające tak, aby zminimalizować wartość kryterium.
+\item Przerywamy algorytm, gdy dodanie lub usunięcie którejkolwiek ze zmiennych nie zmniejszy wartości kryterium informacyjnego.
+\end{enumerate}
+\end{itemize}
+
+```{r step-models-AIC}
+# Model regresji logistycznej pełny
+model.glm <- glm(data = train,
+                 formula = creditability~.,
+                 family = binomial("logit"))
+
+
+# Model regresji logistycznej ze stałą
+model.glm.simple <- glm(data = train,
+                 formula = creditability~1,
+                 family = binomial("logit"))
+
+model.AIC.forward <- step(object = model.glm.simple,
+                          direction = "forward",
+                          scope = list(lower = model.glm.simple,
+                                       upper = model.glm),
+                          k = 2,
+                          trace=0
+                          )
+
+model.AIC.backward <- step(object = model.glm,
+                          direction = "backward",
+                          scope = list(lower = model.glm.simple,
+                                       upper = model.glm),
+                          k = 2,
+                          trace=0
+)
+
+model.AIC.both <- step(object = model.glm.simple,
+                       direction = "both",
+                       scope = list(lower = model.glm.simple,
+                                    upper = model.glm),
+                       k = 2,
+                       trace=0
+)
+```
+
+```{r step-models-BIC}
+model.BIC.forward <- step(object = model.glm.simple,
+                          direction = "forward",
+                          scope = list(lower = model.glm.simple,
+                                       upper = model.glm),
+                          k = log(nrow(train)),
+                          trace=0
+)
+
+model.BIC.backward <- step(object = model.glm,
+                          direction = "backward",
+                          scope = list(lower = model.glm.simple,
+                                       upper = model.glm),
+                          k = log(nrow(train)),
+                          trace=0
+)
+
+model.BIC.both <- step(object = model.glm.simple,
+                       direction = "both",
+                       scope = list(lower = model.glm.simple,
+                                     upper = model.glm),
+                       k = log(nrow(train)),
+                       trace=0
+)
+```
+Porównajmy wartości kryteriów informacyjnych modeli otrzymanych metodami krokowymi.
+
+```{r comp, results='asis'}
+aic.vec <- c(model.AIC.forward$aic,
+             model.AIC.backward$aic,
+             model.AIC.both$aic,
+             model.BIC.forward$aic,
+             model.BIC.backward$aic,
+             model.BIC.both$aic)
+bic.vec <- c(extractAIC(model.AIC.forward, k=log(nrow(train)))[2],
+             extractAIC(model.AIC.backward, k=log(nrow(train)))[2],
+             extractAIC(model.AIC.both, k=log(nrow(train)))[2],
+             extractAIC(model.BIC.forward, k=log(nrow(train)))[2],
+             extractAIC(model.BIC.backward, k=log(nrow(train)))[2],
+             extractAIC(model.BIC.both, k=log(nrow(train)))[2])
+
+tab <- matrix(c(aic.vec, bic.vec), byrow = FALSE, nrow = 6)
+rownames(tab) <- c("model AIC forward", "model AIC backward", "model AIC both",
+                   "model BIC forward", "model BIC backward", "model BIC both")
+colnames(tab) <- c("AIC", "BIC")
+tab <- xtable(tab, caption = "Zestawienie wartości kryteriów informacyjnych rozważanych modeli", digits = c(0, 2, 2), align=c("l", "r", "r"), label = "kryt.inf")
+print(tab, table.placement = "H", comment=FALSE)
+```
+W tabeli \ref{kryt.inf} przedstawiamy wartości kryteriów AIC oraz BIC sześciu modeli. Przez "model `kryterium` `metoda`" rozumiemy model regresji logistycznej, w którym zmienne objaśniające zostały dobrane metodą krokową `metoda` tak, aby zminimalizować wartość kryterium informacyjnego `kryterium`.
+
+Zauważmy, że pierwsze trzy modele odznaczają się tą samą wartością kryteriów AIC i BIC, podobnie jak ostatnie trzy. Sprawdzimy zatem, czy rodzaj metody krokowej ma wpływ na końcową postać modelu, poprzez porównanie zmiennych uwzględnianych przez poszczególne modele.
+
+```{r identical-check}
+# czy są to te same modele wg AIC ?
+cat(paste0("\t Czy model AIC forward i model AIC backward są tym samym modelem? ", identical(sort(names(model.AIC.forward$coefficients)),
+          sort(names(model.AIC.backward$coefficients))), "\n"))
+
+cat(paste0("\t Czy model AIC forward i model AIC both są tym samym modelem? ",
+identical(sort(names(model.AIC.forward$coefficients)),
+          sort(names(model.AIC.both$coefficients))), "\n"))
+
+# czy są to te same modele wg BIC ?
+cat(paste0("\t Czy model BIC forward i model BIC backward są tym samym modelem? ", identical(sort(names(model.BIC.forward$coefficients)),
+          sort(names(model.BIC.backward$coefficients))), "\n"))
+
+cat(paste0("\t Czy model BIC forward i model BIC both są tym samym modelem? ",
+identical(sort(names(model.BIC.forward$coefficients)),
+          sort(names(model.BIC.both$coefficients))), "\n"))
+
+cat(paste0("\t Czy model AIC forward i model BIC forward są tym samym modelem? ",
+identical(sort(names(model.AIC.forward$coefficients)),
+          sort(names(model.BIC.forward$coefficients)))))
+```
+
+Dla obu kryteriów informacyjnych, wybór metody krokowej nie wpływa na końcową postać modelu. Dostajemy zatem dwa różne modele, jeden wybrany przez kryterium AIC, a drugi przez BIC. Od tej pory będziemy je nazywać odpowiednio `model.AIC` i `model.BIC`. Przyjrzyjmy się zmiennym uwzględnianym przez każdy z tych modeli.
+
+```{r}
+model.AIC <- model.AIC.forward
+model.BIC <- model.BIC.forward
+```
+
+Cechy uwzględniane przez `model.AIC`:
+```{r aic-analysis}
+names <- colnames(model.AIC$model)
+names <- names[! names %in% "creditability"]
+
+# Wyrównanie tekstu (na pewno jest jakiś lepszy sposób)
+if (length(names) <= 9){
+  separator = rep(".", length(names))
+} else {
+  separator = c(rep(". ", 9), rep(".", length(names) - 9))
+}
+
+nums <- paste(1:length(names), separator, sep = "")
+cat(paste("\t", nums, names), sep="\n")
+```
+
+Cechy uwzględniane przez `model.BIC`:
+```{r bic-analysis}
+names <- colnames(model.BIC$model)
+names <- names[! names %in% "creditability"]
+
+if (length(names) <= 9){
+  separator = rep(".", length(names))
+} else {
+  separator = c(rep(". ", 9), rep(".", length(names) - 9))
+}
+
+nums <- paste(1:length(names), separator, sep = "")
+cat(paste("\t", nums, names), sep="\n")
+```
+
+`model.AIC` uwzględnia więcej cech niż `model.BIC`. Jest to zgodne z oczekiwaniami, ponieważ jedyną różnicą między tymi kryteriami jest wysokość kary za liczbę współczynników. Kara ta jest większa dla kryterium BIC, zatem model na nim oparty będzie ignorował niektóre zmienne, które `model.AIC` mógł uznać za wystarczająco istotne.
+
+## Wybór zmiennych w oparciu o Information Value
+
+Dopasowywanie modelu regresji logistycznej do danych zawierających predyktory ciągłe niesie za sobą pewne ryzyko -- w modelu zakłada się monotoniczny związek między prawdopodobieństwem sukcesu a predyktorem ciągłym. Nie mamy gwarancji, że takie założenie jest poprawne -- może zdarzyć się, że prawdopodobieństwo, że klient jest klientem dobrym jest duże dla klientów w średnim wieku, ale małe dla klientów znacznie młodszych i starszych. Model regresji nie będzie w stanie odzwierciedlić tej relacji, ponieważ zmienna `age.in.years` jest zmienną ciągłą.
+
+Rozwiązaniem tego problemu może być dyskretyzacja predyktora ciągłego, co pozwoli na dobór osobnego współczynnika regresji dla każdej klasy. Prowadzi to jednak do znacznego zwiększenia liczby parametrów w modelu, więc aby uniknąć problemów z tym związanych, wybierzemy jedynie zmienne istotnie wpływające na predykcję.
+
+Do wyznaczenia mocy predykcyjnej klas wykorzystamy wyrażenia $WoE$ (Weight of Evidence) i $IV$ (Information Value). Chcąc ocenić istotność cechy $X$, przyjmującej $k$ wartości $(x_1, \ldots, x_k)$, obliczymy
+\begin{equation*}
+  WoE(x_i) = \log\left(\frac{\mathbb{P}(X = x_i | \texttt{creditability} = \texttt{good})}{\mathbb{P}(X = x_i | \texttt{creditability} = \texttt{bad})}\right)
+\end{equation*}
+oraz 
+\begin{equation*}
+  IV = \sum_{i=1}^k \left[\mathbb{P}(X = x_i | \texttt{creditability} = \texttt{good}) - \mathbb{P}(X = x_i | \texttt{creditability} = \texttt{bad})\right] \cdot WoE(x_i).
+\end{equation*}
+
+Dokładne prawdopodobieństwa nie są oczywiście znane, więc oszacujemy je jako odpowiednie częstości na podstawie danych ze zbioru treningowego. Przykładowo, przyjmiemy
+\begin{equation*}
+  \mathbb{P}(X = x_i | \texttt{creditability} = \texttt{good}) = \frac{\text{liczba klientów dobrych o wartości $x_i$ cechy $X$ }}{\text{liczba klientów dobrych}}.
+\end{equation*}
+
+Uznajemy, że zmienna $X$ ma średnią moc predykcyjną, gdy $0.1 \leq IV < 0.3$ oraz dużą moc predykcyjną, gdy $IV \geq 0.3$.
+
+Do znalezienia optymalnej dyskretyzacji predyktorów ciągłych, skorzystamy z funkcji `woebin()` z pakietu `scorecard`. Funkcja ta może również połączyć niektóre klasy cech jakościowych, jeżeli będzie to prowadzić do zwiększenia mocy predykcyjnej.
+
+```{r disc, include=FALSE}
+woe <- woebin(dt = as.data.frame(train),
+              y = "creditability",
+              positive = "good")
+```
+Po dyskretyzacji, niektóre klasy cech jakościowych zostały połączone (np. cecha `purpose` zmniejszyła liczbę klas z `r length(levels(purpose))` na `r length(woe$purpose$bin)`), a także wszyskie cechy ilościowe zostały zmienione na jakościowe. Przykładowo, predyktor ciągły `credit.ammount` został zmieniony na cechę dyskretną o klasach `r woe$credit.amount$bin`. Przyjrzyjmy się wartościom $IV$ dla każdej z cech.
+
+```{r iv-data}
+# wyznaczamy IV [inf.v]
+inf.v <- numeric(liczba.cech)
+for (i in 1:liczba.cech) {
+  inf.v[i] <- woe[[i]][[1,"total_iv"]]
+}
+
+# wybieramy [nazwy.iv] zmienne, dla których IV >= 0.3 lub 0.1
+cechy <- colnames(train)[-21]
+cechy.iv.0.3 <- cechy[which(inf.v >= 0.3)]
+cechy.iv.0.1 <- cechy[which(inf.v >= 0.1)]
+
+# ramka danych [data.iv] z wartościami IV dla wszystkich 20 zmiennych
+data.iv <- as.data.frame(cbind(cechy,round(inf.v,4)))
+colnames(data.iv) <- c("Cechy", "InformationValue")
+data.iv$InformationValue <- as.numeric(data.iv$InformationValue)
+
+pal <- c("duza" = "coral2",
+         "srednia" = "deepskyblue2",
+         "mala" = "darkgray")
+data.iv$MocPredykcyjna <- ifelse(data.iv$InformationValue>= 0.3, yes="duza", no=ifelse(data.iv$InformationValue>= 0.1, "srednia", "mala"))
+```
+
+```{r iv-plot, fig.height=6.5, fig.cap="Porównanie Information Value zdyskretyzowanych zmiennych objaśniających."}
+# wykres mocy predykcyjnej dla wszystkich 20 zmiennych 
+# z zaznaczonym poziomem 0.3
+ggplot(data.iv, aes(cechy, InformationValue, fill=MocPredykcyjna))+
+  geom_bar(stat="identity")+
+  geom_hline(aes(yintercept=0.3, linetype="IV = 0.3"), colour=pal["duza"])+
+  geom_hline(aes(yintercept=0.1, linetype="IV = 0.1"), colour=pal["srednia"])+
+  scale_linetype_manual(name="", values = c(2, 2), guide = guide_legend(override.aes = list(color = c(pal["srednia"], pal["duza"]))))+
+  theme(axis.text.x=element_text(angle=45, hjust=1))+
+  scale_fill_manual(values = pal,
+                    limits = names(pal))
+```
+
+Na wykresie \@ref(fig:iv-plot) na pomarańczowo oznaczono zmienne o dużej mocy predykcyjnej ($IV \geq 0.3$), a na niebiesko zmienne o średniej mocy predykcyjnej ($0.1 \leq IV \leq 0.3$). Skonstruujemy zatem dwa modele regresji logistycznej (nazywane `model.0.3` i `model.0.1`), przy czym pierwszy z nich uwzględniać będzie jedynie zmienne o dużej, a drugi o dużej i średniej mocy predykcyjnej.
+
+W tym celu zmodyfikujemy zbiór treningowy tak, aby wartości w nim były zgodne z nowo otrzymaną dyskretyzacją. W prosty sposób pozwala to zrobić funkcja `woebin_ply()` z pakietu `scorecard`.
+```{r iv-selection, include=FALSE}
+# nazwy.iv + creditability jako [nazwy.iv.all]
+cechy.iv.all.0.3 <- c(cechy.iv.0.3, "creditability")
+train.selection.0.3 <- woebin_ply(dt = train[,cechy.iv.all.0.3],
+                                  bins = woe,
+                                  to = "bin") %>% mutate_if(is.character, as.factor)
+
+
+test.selection.0.3 <- woebin_ply(dt = test[,cechy.iv.all.0.3],
+                                  bins = woe,
+                                  to = "bin") %>% mutate_if(is.character, as.factor)
+
+
+cechy.iv.all.0.1 <- c(cechy.iv.0.1, "creditability")
+train.selection.0.1 <- woebin_ply(dt = train[,cechy.iv.all.0.1],
+                                  bins = woe,
+                                  to = "bin") %>% mutate_if(is.character, as.factor)
+
+# i podobnie tworzymy "nowy" zbiór testowy [test.selection]
+test.selection.0.1 <- woebin_ply(dt = test[,cechy.iv.all.0.1],
+                                  bins = woe,
+                                  to = "bin") %>% mutate_if(is.character, as.factor)
+```
+
+Przed dopasowaniem modeli regresji logistycznej, zweryfikujemy założenie o monotoniczności prawdopodobieństwa sukcesu w zależności od $WoE$ kolejnych klas w zmiennych objaśniających.
+
+```{r woe-plot, fig.height=6, fig.cap="Oszacowanie prawdopodobieństwa bycia dobrym klientem w zależności od $WoE$ dla cech o przynajmniej średniej mocy predykcyjnej."}
+# sprawdzamy założenia spełnia założenie dotyczące monotoniczności
+# względem prawdopodobieństwa sukcesu estymowanego
+# na podstawie zbioru treningowego
+cols.to.check <- data.iv$Cechy[data.iv$InformationValue >= 0.1]
+
+plot_woe <- function(col) {
+  ggplot(data=woe[[col]],aes(x=woe,y=posprob))+
+      geom_line()+
+      labs(title=col)
+}
+
+plots <- lapply(cols.to.check, plot_woe)
+do.call("grid.arrange", c(plots, ncol=3))
+```
+
+Z wykresów przedstawionych na rysunku \@ref(fig:woe-plot) stwierdzamy, że założenie o monotoniczności prawdopodobieństwa sukcesu jako funkcji zależnej od $WoE$ jest spełnione dla każdej z rozpatrywanych zmiennych objaśnianych. Możemy zatem przystąpić do konstrukcji modeli regresji logistycznej `model.0.3` oraz `model.0.1`.
+```{r iv-models-1}
+model.0.3 <- glm(formula = creditability~.,
+          data = train.selection.0.3,
+          family = binomial("logit"))
+
+model.0.1 <- glm(formula = creditability~.,
+          data = train.selection.0.1,
+          family = binomial("logit"))
+```
+
+Na skutek dyskretyzacji cech ciągłych, modele te mogą mieć więcej parametrów niż przewidujemy. Zauważmy, że `model.0.1` uwzględnia `r ncol(model.0.1$model)-1` cech i zawiera `r length(model.0.1$coefficients)` parametry. Pomimo, że nie jest to jeszcze bardzo duża liczba, gdyby w naszym zbiorze danych występowało więcej zmiennych ciągłych, wzrost liczby parametrów po dyskretyzacji mógłby doprowadzić do problemów związanych z nieistnieniem ich oszacowań. Aby temu zapobiec, każdej klasie przyporządkujemy odpowiadającą jej wartość $WoE$, otrzymując w ten sposób jedynie predyktory ciągłe w których, jak sprawdziliśmy na rysunku \@ref(fig:woe-plot), zachowana jest monotoniczność prawdopodobieństwa sukcesu w zależności od każdego z predyktorów. Odpowiedniki modeli `model.0.3` i `model.0.1` oparte na tak uciąglonych danych nazwiemy `model.0.3.new` i `model.0.1.new`.
+```{r iv-models-2, include=FALSE}
+# nowy zbiór treningowy [train.selection.2] i
+# nowy zbiór testowy [test.selection.2]
+# każdej klasie pochodzącej z danej zmiennej przyporządkowujemy 
+# odpowiadającą jej wartość WoE
+train.selection.0.3.new <- woebin_ply(dt = train[,cechy.iv.all.0.3],
+                                      bins = woe,
+                                      to = "woe")
+
+# i podobnie tworzymy "nowy" zbiór testowy [test.selection]
+test.selection.0.3.new <- woebin_ply(dt = test[,cechy.iv.all.0.3],
+                                      bins = woe,
+                                      to = "woe")
+
+
+# model M4 oparty na tak zmienionych zmiennych
+model.0.3.new <- glm(formula = creditability~.,
+          data = train.selection.0.3.new,
+          family = binomial("logit"))
+
+train.selection.0.1.new <- woebin_ply(dt = train[,cechy.iv.all.0.1],
+                                      bins = woe,
+                                      to = "woe")
+
+# i podobnie tworzymy "nowy" zbiór testowy [test.selection]
+test.selection.0.1.new <- woebin_ply(dt = test[,cechy.iv.all.0.1],
+                                      bins = woe,
+                                      to = "woe")
+
+
+# model M4 oparty na tak zmienionych zmiennych
+model.0.1.new <- glm(formula = creditability~.,
+          data = train.selection.0.1.new,
+          family = binomial("logit"))
+```
+
+Otrzymane w ten sposób modele mają dzięki temu dokładnie tyle parametrów, co liczba zmiennych objaśniających plus wyraz wolny (`r length(model.0.1.new$coefficients)` w przypadku modelu `model.0.1.new` i `r length(model.0.3.new$coefficients)` dla modelu `model.0.3.new`).
+
+Skonstruowaliśmy do tej pory 6 modeli regresji logistycznej. Przystąpimy teraz do oceny jakości tworzonych przez nie predykcji.
+
+# Ocena jakości klasyfikatora binarnego
+
+W celu udzielenia odpowiedzi na pytanie, który z dopasowanych modeli daje najlepsze predykcje, wyznaczymy prognozy dla danych ze zbioru testowego. Za pomocą funkcji `predict.glm()` z pakietu `stats`, obliczymy prawdopodobieństwa bycia dobrym klientem dla danych testowych, wskazywane przez opracowane modele. 
+```{r predictions}
+pred.AIC <- predict.glm(model.AIC,
+                              newdata = test,
+                              type = "response")
+pred.BIC <- predict.glm(model.BIC,
+                              newdata = test,
+                              type = "response")
+pred.0.3 <- predict.glm(model.0.3,
+                              newdata = test.selection.0.3,
+                              type = "response")
+pred.0.1 <- predict.glm(model.0.1,
+                              newdata = test.selection.0.1,
+                              type = "response")
+pred.0.3.new <- predict.glm(model.0.3.new,
+                              newdata = test.selection.0.3.new,
+                              type = "response")
+pred.0.1.new <- predict.glm(model.0.1.new,
+                              newdata = test.selection.0.1.new,
+                              type = "response") 
+```
+
+## Ocena na podstawie macierzy pomyłek
+
+Przyjmując regułę klasyfikacyjną opisaną równaniem \eqref{regklas} z progiem $c=\frac12$, dokonujemy klasyfikacji klientów na dobrych i złych. Wyniki tej klasyfikacji porównamy z rzeczywistymi etykietami i zestawimy w macierzach pomyłek. 
+Są to macierze postaci
+\begin{table}[H]
+\centering
+\begin{tabular}{rrr}
+  \hline
+ & bad & good \\ 
+  \hline
+bad &  $TN$ &  $FP$ \\ 
+  good &  $FN$ & $TP$ \\ 
+   \hline
+\end{tabular}
+\caption{Macierz pomyłek klasyfikatora binarnego} 
+\label{cm}
+\end{table}
+Wiersze macierzy oznaczają rzeczywistą wartość zmiennej `creditability`, natomiast kolumny predykcję modelu. Wartości w macierzy należy zatem rozumieć następująco:
+
+* $TN$ (True Negative) --- liczba klientów złych, których model poprawnie zaklasyfikował jako złych,
+* $FP$ (False Positive) --- liczba klientów złych, których model niepoprawnie zaklasyfikował jako dobrych,
+* $FN$ (False Negative) --- liczba klientów dobrych, których model niepoprawnie zaklasyfikował jako złych,
+* $TP$ (True Positive) --- liczba klientów dobrych, których model poprawnie zaklasyfikował jako dobrych.
+
+```{r cm}
+cm.AIC <- table(real = test$creditability,
+              pred = recode_factor(as.factor(pred.AIC > 0.5),
+                                   "FALSE" = "bad", "TRUE" = "good"))
+
+cm.BIC <- table(real = test$creditability,
+              pred = recode_factor(as.factor(pred.BIC > 0.5),
+                                   "FALSE" = "bad", "TRUE" = "good"))
+
+cm.0.3 <- table(real = test.selection.0.3$creditability,
+              pred = recode_factor(as.factor(pred.0.3 > 0.5),
+                                   "FALSE" = "bad", "TRUE" = "good"))
+
+cm.0.1 <- table(real = test.selection.0.1$creditability,
+              pred = recode_factor(as.factor(pred.0.1 > 0.5),
+                                   "FALSE" = "bad", "TRUE" = "good"))
+
+cm.0.3.new <- table(real = test.selection.0.3.new$creditability,
+              pred = recode_factor(as.factor(pred.0.3.new > 0.5),
+                                   "FALSE" = "bad", "TRUE" = "good"))
+
+cm.0.1.new <- table(real = test.selection.0.1.new$creditability,
+              pred = recode_factor(as.factor(pred.0.1.new > 0.5),
+                                   "FALSE" = "bad", "TRUE" = "good"))
+```
+
+```{r table-grid, results='asis'}
+# Create example data frames
+# Convert data frames to xtables
+table_list <- list(cm.AIC, cm.0.3, cm.0.3.new, cm.BIC, cm.0.1, cm.0.1.new)
+model_names <- c("model.AIC", "model.0.3", "model.0.3.new", "model.BIC", "model.0.1", "model.0.1.new")
+
+cat("\\begin{multicols}{2}\n")
+for (i in seq_along(table_list)) {
+  tab <- xtable(table_list[[i]], caption = paste0("Macierz pomyłek modelu \\texttt{", model_names[i], "}."), label = paste0("cm.", model_names[i]))
+  print(tab, table.placement = "H", comment=FALSE)
+  if (i == 3){cat("\\columnbreak\n")}
+}
+cat("\\end{multicols}")
+```
+Na podstawie macierzy pomyłek przedstawionych w tabelach \ref{cm.model.AIC}--\ref{cm.model.0.1.new} wyznaczymy podstawowe wskaźniki służące do porównywania jakości predykcji modeli.
+
+\newpage
+
+Skupimy się na takich kryteriach jak:
+
+* dokładność (ang. accuracy = $ACC$) $$ACC = \frac{TP + TN}{TP + TN + FP + FN},$$
+
+* błąd klasyfikacji (ang. error) $$1 - ACC = \frac{FP + FN}{TP + TN + FP + FN},$$
+
+* precyzja przewidywania pozytywnego (ang. positive prediction value = $PPV$) $$PPV = \frac{TP}{TP + FP},$$
+
+* precyzja przewidywania negatywnego (ang. negative prediction value = $NPV$) $$NPV = \frac{TN}{TN + FN},$$
+
+* czułość (ang. sensitivity, true positive rate = $TPR$) $$TPR = \frac{TP}{TP + FN},$$
+
+* specyficzność (ang. specificity, true negative rate = $TPR$) $$TNR = \frac{TN}{TN + FP}.$$
+
+Każdy z powyższych wskaźników przyjmuje wartości z przedziału $[0, 1]$, przy czym 0 oznacza najgorsze dopasowanie, natomiast 1 najlepsze (poza błędem klasyfikacji, gdzie oczywiście interpretacja jest odwrotna).
+
+```{r measures}
+wskazniki <- function(cm) {
+  tn <- cm[1,1]
+  fp <- cm[1,2]
+  fn <- cm[2,1]
+  tp <- cm[2,2]
+  
+  acc <- (tp + tn)/(tp + fp + fn + tn)
+  err <- 1 - acc
+  ppv <- tp / (tp + fp)
+  npv <- tn / (tn + fn)
+  sensitivity <- tp / (tp + fn)
+  specificity <- tn / (tn + fp)
+  return(c("accuracy" = acc, "error" = err, "PPV" = ppv, "NPV" = npv, "sensitivity" = sensitivity, "specificity" = specificity))
+}
+```
+
+```{r measures-tab, results='asis'}
+tab <- rbind(wskazniki(cm.AIC), wskazniki(cm.BIC), wskazniki(cm.0.3),
+             wskazniki(cm.0.1), wskazniki(cm.0.3.new), wskazniki(cm.0.1.new))
+rownames(tab) <- c("model.AIC", "model.BIC", "model.0.3", "model.0.1", "model.0.3.new", "model.0.1.new")
+tab <- xtable(tab, caption = "Kryteria oceny modeli scoringowych.", label="wskazniki", digits = c(0, 4, 4, 4, 4, 4, 4), align = c("l", "r", "r", "r", "r" , "r" , "r"))
+print(tab, table.placement = "H", comment = FALSE)
+```
+
+Na podstawie tabeli \ref{wskazniki} nie jesteśmy w stanie jednoznacznie określić, który model jest najlepszy, ponieważ żaden z nich nie jest jednocześnie najlepszy według wszystkich wskaźników. Warto natomiast zauważyć, że `model.BIC` osiąga najlepsze wyniki dla pięciu z sześciu rozważanych wskaźników, przy jednocześnie niedużej liczbie parametrów (`r length(model.BIC$coefficients)` parametrów).
+
+## Ocena na podstawie krzywej ROC
+
+Zastosujemy również inne podejście do oceny jakości klasyfikatorów, oparte na krzywej ROC.
+Aby móc zdefiniować tę krzywą, potrzebne nam będą pojęcia czułości, oraz swoistości testu diagnostycznego reguły klasyfikacyjnej $d$, opisanej równaniem \eqref{regklas}. Niech $p(\mathbf{X})$ będzie zmienną losową określającą prawdopodobieństwo, że klient o charakterystyce $\mathbf{X}$ jest dobrym klientem, $E$ będzie etykietą klienta ("good"/"bad").
+
+\newpage
+
+Dla ustalonego progu $c$, definiujemy
+
+* $F(c) = \mathbb{P}(p(\mathbf{X}) \leq c\,|\,E = \text{"bad"})$ -- dystrybuanta zmiennej $p(\mathbf{X})$ w grupie złych klientów,
+
+* $G(c) = \mathbb{P}(p(\mathbf{X}) \leq c\,|\,E = \text{"good"})$ -- dystrybuanta zmiennej $p(\mathbf{X})$ w grupie dobrych klientów,
+
+* $SE(c) = 1 - G(c)$ -- czułość testu diagnostycznego klasyfikatora $d$,
+
+* $SP(c) = F(c)$ -- swoistość testu diagnostycznego klasyfikatora $d$.
+
+Krzywą ROC nazywamy zbiór punktów postaci
+\begin{equation*}
+  ROC = \left\{ \left(1 - SP(c), SE(c)\right) : -\infty \leq c \leq \infty \right\}.
+\end{equation*}
+
+Zauważmy, że wystarczy rozważać $c \in [0, 1]$, ponieważ zmienna $p(\mathbf{X})$ przyjmuje wartości jedynie z tego przedziału.
+
+W praktyce, za $F(\cdot)$ i $G(\cdot)$ podstawiamy dystrybuanty empiryczne $F_n(\cdot)$ i $G_m(\cdot)$, wyznaczone na podstawie danych z grupy złych i dobrych klientów.
+
+```{r roc-plot, fig.height=5.25, fig.cap="Krzywe ROC rozważanych klasyfikatorów."}
+roc.AIC <- roc(test$creditability, pred.AIC, auc=TRUE)
+roc.BIC <- roc(test$creditability, pred.BIC, auc=TRUE)
+roc.0.3 <- roc(test.selection.0.3$creditability, pred.0.3, auc=TRUE)
+roc.0.1 <- roc(test.selection.0.1$creditability, pred.0.1, auc=TRUE)
+roc.0.3.new <- roc(test.selection.0.3.new$creditability, pred.0.3.new, auc=TRUE)
+roc.0.1.new <- roc(test.selection.0.1.new$creditability, pred.0.1.new, auc=TRUE)
+
+roc.list <- list(roc.AIC, roc.BIC, roc.0.3, roc.0.1, roc.0.3.new, roc.0.1.new)
+et.AIC <- paste0("model.AIC, AUC = ", round(roc.AIC$auc, 4))
+et.BIC <- paste0("model.BIC, AUC = ", round(roc.BIC$auc, 4))
+et.0.3 <- paste0("model.0.3, AUC = ", round(roc.0.3$auc, 4))
+et.0.1 <- paste0("model.0.1, AUC = ", round(roc.0.1$auc, 4))
+et.0.3.new <- paste0("model.0.3.new, AUC = ", round(roc.0.3.new$auc, 4))
+et.0.1.new <- paste0("model.0.1.new, AUC = ", round(roc.0.1.new$auc, 4))
+
+ggroc(roc.list, legacy.axes = TRUE)+
+  scale_color_discrete(labels=c(et.AIC, et.BIC, et.0.3, et.0.1, et.0.3.new, et.0.1.new))+
+  labs(x="1-Specyficznosc", y= "Czulosc",color="Model i AUC")+
+  geom_segment(aes(x = 0, xend = 1, y = 0, yend = 1),
+               color="darkgrey",
+               linetype="dashed")+
+  theme(legend.position=c(0.8,0.28))
+```
+
+Z rysunku \@ref(fig:roc-plot) zauważamy, że krzywe ROC sześciu klasyfikatorów przecinają się. Aby zdecydować który z nich jest najlepszy względem tego kryterium, przyjrzymy się polom pod krzywymi, tj. wartościom $AUC$. Największe z nich dostajemy dla krzywej ROC klasyfikatora `model.0.1`.
+
+## Ocena na podstawie statystyki Kołmogorowa-Smirnowa
+
+Ostatnim wskaźnikiem, który wykorzystamy do oceny jakości klasyfikatorów, będzie statystyka Kołmogorowa-Smirnowa. Przyjmując wprowadzone wcześniej oznaczenia dystrybuant empirycznych $F_n$ i $G_n$, jej wartość definiujemy jako
+\begin{equation*}
+D = \sup_{t \in [0, 1]}|F_n(t) - G_n(t)|.
+\end{equation*}
+
+Statystyka przyjmuje wartości z przedziału $[0, 1]$, przy czym większa wartość wskazuje na lepsze rozdzielanie grup dobrych i złych klientów przez model. Zestawimy wartości statystyki Kołmogorowa-Smirnowa w tabeli \ref{KS}.
+
+```{r ks, include=FALSE}
+ks.AIC <- perf_eva(pred = pred.AIC,
+                 label = test$creditability,
+                 binomial_metric = "ks",
+                 confusion_matrix = TRUE,
+                 threshold = 0.5,
+                 show_plot = "roc")$binomial_metric$dat$KS
+
+ks.BIC <- perf_eva(pred = pred.BIC,
+                 label = test$creditability,
+                 binomial_metric = "ks",
+                 confusion_matrix = TRUE,
+                 threshold = 0.5,
+                 show_plot = "roc")$binomial_metric$dat$KS
+
+ks.0.3 <- perf_eva(pred = pred.0.3,
+                 label = test.selection.0.3$creditability,
+                 binomial_metric = "ks",
+                 confusion_matrix = TRUE,
+                 threshold = 0.5,
+                 show_plot = "roc")$binomial_metric$dat$KS
+
+ks.0.1 <- perf_eva(pred = pred.0.1,
+                 label = test.selection.0.1$creditability,
+                 binomial_metric = "ks",
+                 confusion_matrix = TRUE,
+                 threshold = 0.5,
+                 show_plot = "roc")$binomial_metric$dat$KS
+
+ks.0.3.new <- perf_eva(pred = pred.0.3.new,
+                 label = test.selection.0.3.new$creditability,
+                 binomial_metric = "ks",
+                 confusion_matrix = TRUE,
+                 threshold = 0.5,
+                 show_plot = "roc")$binomial_metric$dat$KS
+
+ks.0.1.new <- perf_eva(pred = pred.0.1.new,
+                 label = test.selection.0.1.new$creditability,
+                 binomial_metric = "ks",
+                 confusion_matrix = TRUE,
+                 threshold = 0.5,
+                 show_plot = "roc")$binomial_metric$dat$KS
+```
+
+```{r ks-table, results='asis'}
+tab <- matrix(c(ks.AIC, ks.BIC, ks.0.3, ks.0.1, ks.0.3.new, ks.0.1.new), nrow = 1)
+colnames(tab) <- c("model.AIC", "model.BIC", "model.0.3", "model.0.1", "model.0.3.new", "model.0.1.new")
+rownames(tab) <- "Statystyka K-S"
+tab <- xtable(tab, caption = "Wartości statystyki Kołmogorowa-Smirnowa.", label = "KS", digits = c(0, rep(4, 6)))
+print(tab, table.placement = "H", comment = F)
+```
+
+Wartości statystyki Kołmogorowa-Smirnowa sugerują, że najlepsze rozróżnienie klientów dobrych od złych otrzymujemy stosując `model.0.1.new`, a niewiele gorszy jest `model.0.1`.
+
+## Wybór najlepszego modelu
+
+Dysponując sześcioma modelami i ośmioma miarami jakości (6 wskaźników opartych na macierzy pomyłek, pole pod krzywą ROC i statystyka K-S), spróbujemy wybrać w pewnym sensie najlepszy model.
+
+W oparciu o wskaźniki bazujące na macierzy pomyłek (tabela \ref{wskazniki}), najbardziej obiecujący wydaje się być `model.BIC`. Ponadto, za warte rozważenia uznajemy `model.AIC` i `model.0.1`, ponieważ dają one zadowalające rezultaty dla każdego ze wskaźników. Pozostałe modele (`model.0.3`, `model.0.3.new` i `model.0.1.new`) uznajemy za gorsze, ponieważ mają wyraźnie niższą specyficzność.
+
+Największe pola pod krzywymi ROC otrzymujemy kolejno dla `model.0.1`, `model.0.1.new`, `model.BIC` oraz `model.AIC`. Pozostałe modele (`model.0.3` i `model.0.3.new`) uznajemy za gorsze, ponieważ mają znacznie mniejsze pola pod krzywymi. 
+
+Bazując na wartościach statystyki Kołmogorowa-Smirnowa, najlepsze zdolności do rozróżniania grup klientów wykazują `model.0.1.new` i `model.0.1`.
+
+Przyjmujemy zatem `model.0.1` za najlepszy, ponieważ poza posiadaniem największego pola pod krzywą ROC daje on dobre wyniki według każdego z pozostałych wskaźników.
+
+# Wybór optymalnej wartości progowej
+
+Dotychczas przyjmowaliśmy próg $c = \frac12$, tzn. klienta uznawaliśmy za dobrego, gdy wyznaczone przez model prawdopodobieństwo, że będzie to dobry klient wynosiło ponad 50\%. Zbadamy teraz, jak zmiana tego progu wpłynie na jakość sześciu rozważanych modeli.
+
+Za optymalny próg odcięcia będziemy rozumieli taką liczbę $c$, dla której reguła klasyfikacyjna \eqref{regklas} optymalizuje pewne kryterium. Oczywiście, dla różnych kryteriów możemy otrzymać znacząco różne progi. W pakiecie `optimalCutoff` mamy do dyspozycji ponad 30 kryteriów. Skupimy się jedynie na trzech podejściach:
+
+1. minimalizacja $\sqrt{FPR^2 + FNR^2}$,
+
+2. maksymalizacja $TP + TN$,
+
+3. maksymalizacja indeksu Youdena: $TPR + TNR - 1$.
+
+$FPR$ i $FNR$ oznaczają tutaj odpowiednio False Positive Rate oraz False Negative Rate i są zdefiniowane jako
+\begin{equation*}
+  FPR = \frac{FP}{FP + TN}, \qquad FNR = \frac{FN}{FN + TP}.
+\end{equation*}
+
+Zauważmy, że kryterium 2. możemy równoważnie zastąpić maksymalizacją $ACC$.
+
+```{r optimal-cutoff}
+optimal.cutoff <- function(real, pred){
+  
+  # bierzemy pod uwagę punkty odcięcia c z wektora 0, 0.01, 0.02, ..., 0.99, 1
+  zakres <- seq(0, 1, 0.01)
+  
+  # długość tego wektora [zakres] 
+  n <- length(zakres)
+  
+  # [n1] to pierwszy element wektora [zakres], który jest powyżej min(pred)
+  n1 <- which(zakres > min(pred))[1]
+  
+  # [n2] to ostatni element wektora [zakres], który jest poniżej max(pred)
+  n2 <- tail(which(zakres < max(pred)),1)
+  
+  # macierz [criteria.results], rozmiaru n x 3, wartości obliczanych dla 
+  # poszczególnych kryteriów 
+  criteria.results <- matrix(0, nrow=n, ncol=3)
+
+  # sprawdzamy tylko indeksy z zakresu n1:n2, bo pozostałe macierze pomyłek
+  # się trywializują
+  for (i in 1:n) {
+    
+    # macierz pomyłek [cm] oparta na 
+    # real = real,
+    # pred = "good" if pred > zakres[i] else "bad"
+    cm <- table(real = real,
+                pred = recode_factor(as.factor(pred > zakres[i]),
+                                   "FALSE" = "bad", "TRUE" = "good")
+    )
+    
+    # dla i < n1 wszystko przewidujemy jako "good"
+    if(i < n1){
+      
+      tn <- 0
+      fn <- 0
+      fp <- cm[1,1]
+      tp <- cm[2,1]
+      
+    }
+    # dla n1 <= i <= n2 wszystko jest "standardowo"
+    else if((i >= n1) & (i <= n2)){
+      
+      tn <- cm[1,1]
+      fn <- cm[2,1]
+      fp <- cm[1,2]
+      tp <- cm[2,2]
+      
+    }
+    # dla i > n2 wszystko przewidujemy jako "bad"
+    else if(i > n2){
+    
+     tn <- cm[1,1]
+     fn <- cm[2,1]
+     fp <- 0
+     tp <- 0
+  }
+ 
+    # wyznaczamy [fpr] oraz [fnr]
+    fpr <- fp / (fp + tn)
+    fnr <- fn / (fn + tp)
+    
+    # podstawiamy je do [k1], czyli sqrt(FPR**2+ FNR**2),
+    # tj. wartość, która minimalizujemy w kryterium 1.
+    k1 <- sqrt( (fpr)**2 + (fnr)**2 )
+    
+    # tworzymy też [k2], czyli TP + TN, 
+    # tj. wartość, którą maksymalizujemy w kryterium 2
+    k2 <- tn + tp
+    
+    # wyznaczamy [se] (sensitivity) oraz [sp] (specifity)
+    se <- tp / (tp + fn)
+    sp <- tn / (tn + fp)
+    
+    # tworzymy też [k3], czyli se + sp - 1,
+    # tj. wartość, którą maksymalizujemy w kryterium 3.
+    k3 <- se + sp - 1
+    
+    criteria.results[i,] <- c(k1,k2,k3)
+  }
+
+  # optymalne punkty odcięcia [c.x], gdzie x=1,2,3
+  c.1 <- zakres[which(criteria.results[,1] == min(criteria.results[,1]))][1]
+  c.2 <- zakres[which(criteria.results[,2] == max(criteria.results[,2]))][1]
+  c.3 <- zakres[which(criteria.results[,3] == max(criteria.results[,3]))][1]
+
+  # zwracamy wektor optymalnych punktów odcięcia c(c.1, c.2, c.3)
+  return(c(c.1,c.2,c.3))
+}
+```
+
+```{r optimal-cutoff-models}
+opt.AIC <- optimal.cutoff(real = test$creditability,
+                          pred=pred.AIC)
+
+opt.BIC <- optimal.cutoff(real = test$creditability,
+                          pred=pred.BIC)
+
+opt.0.3 <- optimal.cutoff(real = test.selection.0.3$creditability,
+                          pred=pred.0.3)
+
+opt.0.1 <- optimal.cutoff(real = test.selection.0.1$creditability,
+                          pred=pred.0.1)
+
+opt.0.3.new <- optimal.cutoff(real = test.selection.0.3.new$creditability,
+                          pred=pred.0.3.new)
+
+opt.0.1.new <- optimal.cutoff(real = test.selection.0.1.new$creditability,
+                          pred=pred.0.1.new)
+```
+
+```{r optimal-cutoff-table, results='asis'}
+tab <- matrix(c(opt.AIC, opt.BIC, opt.0.3, opt.0.1, opt.0.3.new, opt.0.1.new), byrow=FALSE, nrow = 3)
+colnames(tab) <- c("model.AIC", "model.BIC", "model.0.3", "model.0.1", "model.0.3.new", "model.0.1.new")
+rownames(tab) <- c("kryterium 1.", "kryterium 2.", "kryterium 3.")
+
+tab <- xtable(tab, caption = "Optymalne wartości progowe wskazane przez rozważane kryteria.", label="optcut", digits = c(0, rep(2, 6)))
+print(tab, table.placement = "H", comment=FALSE)
+```
+
+Sprawdzimy czy dla nowych progów, wskazanych w tabeli \ref{optcut}, wybrane kryteria są w istocie optymalizowane.
+
+```{r crit-diff}
+k.diff <- function(cm.old, cm.new, criterium) {
+  x <- wskazniki(cm.old)
+  y <- wskazniki(cm.new)
+  if (criterium==1){
+    k.old <- sqrt((1-x[["sensitivity"]])**2 + (1-x[["specificity"]])**2)
+    k.new <- sqrt((1-y[["sensitivity"]])**2 + (1-y[["specificity"]])**2)
+  }else if (criterium==2){
+    k.old <- x[["accuracy"]]
+    k.new <- y[["accuracy"]]
+  }else if (criterium==3){
+    k.old <- x[["sensitivity"]] + x[["specificity"]] - 1
+    k.new <- y[["sensitivity"]] + y[["specificity"]] - 1
+  }
+  return(c(k.old, k.new))
+}
+```
+```{r new-cm-AIC}
+cm.AIC.1 <- table(real = test$creditability,
+              pred = recode_factor(as.factor(pred.AIC > opt.AIC[1]),
+                                   "FALSE" = "bad", "TRUE" = "good"))
+cm.AIC.2 <- table(real = test$creditability,
+              pred = recode_factor(as.factor(pred.AIC > opt.AIC[2]),
+                                   "FALSE" = "bad", "TRUE" = "good"))
+cm.AIC.3 <- table(real = test$creditability,
+              pred = recode_factor(as.factor(pred.AIC > opt.AIC[3]),
+                                   "FALSE" = "bad", "TRUE" = "good"))
+diff.AIC <- c(k.diff(cm.AIC, cm.AIC.1, 1), k.diff(cm.AIC, cm.AIC.2, 2), k.diff(cm.AIC, cm.AIC.3, 3))
+```
+```{r new-cm-BIC}
+cm.BIC.1 <- table(real = test$creditability,
+              pred = recode_factor(as.factor(pred.BIC > opt.BIC[1]),
+                                   "FALSE" = "bad", "TRUE" = "good"))
+cm.BIC.2 <- table(real = test$creditability,
+              pred = recode_factor(as.factor(pred.BIC > opt.BIC[2]),
+                                   "FALSE" = "bad", "TRUE" = "good"))
+cm.BIC.3 <- table(real = test$creditability,
+              pred = recode_factor(as.factor(pred.BIC > opt.BIC[3]),
+                                   "FALSE" = "bad", "TRUE" = "good"))
+diff.BIC <- c(k.diff(cm.BIC, cm.BIC.1, 1), k.diff(cm.BIC, cm.BIC.2, 2), k.diff(cm.BIC, cm.BIC.3, 3))
+```
+```{r new-cm-0.3}
+cm.0.3.1 <- table(real = test$creditability,
+              pred = recode_factor(as.factor(pred.0.3 > opt.0.3[1]),
+                                   "FALSE" = "bad", "TRUE" = "good"))
+cm.0.3.2 <- table(real = test$creditability,
+              pred = recode_factor(as.factor(pred.0.3 > opt.0.3[2]),
+                                   "FALSE" = "bad", "TRUE" = "good"))
+cm.0.3.3 <- table(real = test$creditability,
+              pred = recode_factor(as.factor(pred.0.3 > opt.0.3[3]),
+                                   "FALSE" = "bad", "TRUE" = "good"))
+diff.0.3 <- c(k.diff(cm.0.3, cm.0.3.1, 1), k.diff(cm.0.3, cm.0.3.2, 2), k.diff(cm.0.3, cm.0.3.3, 3))
+```
+```{r new-cm-0.1}
+cm.0.1.1 <- table(real = test$creditability,
+              pred = recode_factor(as.factor(pred.0.1 > opt.0.1[1]),
+                                   "FALSE" = "bad", "TRUE" = "good"))
+cm.0.1.2 <- table(real = test$creditability,
+              pred = recode_factor(as.factor(pred.0.1 > opt.0.1[2]),
+                                   "FALSE" = "bad", "TRUE" = "good"))
+cm.0.1.3 <- table(real = test$creditability,
+              pred = recode_factor(as.factor(pred.0.1 > opt.0.1[3]),
+                                   "FALSE" = "bad", "TRUE" = "good"))
+diff.0.1 <- c(k.diff(cm.0.1, cm.0.1.1, 1), k.diff(cm.0.1, cm.0.1.2, 2), k.diff(cm.0.1, cm.0.1.3, 3))
+```
+```{r new-cm-0.3.new}
+cm.0.3.new.1 <- table(real = test$creditability,
+              pred = recode_factor(as.factor(pred.0.3.new > opt.0.3.new[1]),
+                                   "FALSE" = "bad", "TRUE" = "good"))
+cm.0.3.new.2 <- table(real = test$creditability,
+              pred = recode_factor(as.factor(pred.0.3.new > opt.0.3.new[2]),
+                                   "FALSE" = "bad", "TRUE" = "good"))
+cm.0.3.new.3 <- table(real = test$creditability,
+              pred = recode_factor(as.factor(pred.0.3.new > opt.0.3.new[3]),
+                                   "FALSE" = "bad", "TRUE" = "good"))
+diff.0.3.new <- c(k.diff(cm.0.3.new, cm.0.3.new.1, 1), k.diff(cm.0.3.new, cm.0.3.new.2, 2), k.diff(cm.0.3.new, cm.0.3.new.3, 3))
+```
+```{r new-cm-0.1.new}
+cm.0.1.new.1 <- table(real = test$creditability,
+              pred = recode_factor(as.factor(pred.0.1.new > opt.0.1.new[1]),
+                                   "FALSE" = "bad", "TRUE" = "good"))
+cm.0.1.new.2 <- table(real = test$creditability,
+              pred = recode_factor(as.factor(pred.0.1.new > opt.0.1.new[2]),
+                                   "FALSE" = "bad", "TRUE" = "good"))
+cm.0.1.new.3 <- table(real = test$creditability,
+              pred = recode_factor(as.factor(pred.0.1.new > opt.0.1.new[3]),
+                                   "FALSE" = "bad", "TRUE" = "good"))
+diff.0.1.new <- c(k.diff(cm.0.1.new, cm.0.1.new.1, 1), k.diff(cm.0.1.new, cm.0.1.new.2, 2), k.diff(cm.0.1.new, cm.0.1.new.3, 3))
+```
+
+```{r new-crit-table-1, results='asis'}
+tab <- matrix(c(diff.AIC, diff.BIC, diff.0.3), byrow=FALSE, nrow=6)
+colnames(tab) <- c("model.AIC", "model.BIC", "model.0.3")
+rownames(tab) <- c("kryt. 1 dla progu 0.5", "kryt. 1 dla optymalnego progu",
+                   "kryt. 2 dla progu 0.5", "kryt. 2 dla optymalnego progu",
+                   "kryt. 3 dla progu 0.5", "kryt. 3 dla optymalnego progu")
+
+tab <- xtable(tab, caption = "Wartości wybranych kryteriów pierwszysch trzech modeli dla różnych progów.", label="optcrit1", digits = c(0, rep(4, 3)), align = c("l", rep("r", 3)))
+print(tab, table.placement = "H", comment=FALSE)
+```
+```{r new-crit-table-2, results='asis'}
+tab <- matrix(c(diff.0.1, diff.0.3.new, diff.0.1.new), byrow=FALSE, nrow=6)
+colnames(tab) <- c("model.0.1", "model.0.3.new", "model.0.1.new")
+rownames(tab) <- c("kryt. 1 dla progu 0.5", "kryt. 1 dla optymalnego progu",
+                   "kryt. 2 dla progu 0.5", "kryt. 2 dla optymalnego progu",
+                   "kryt. 3 dla progu 0.5", "kryt. 3 dla optymalnego progu")
+
+tab <- xtable(tab, caption = "Wartości wybranych kryteriów kolejnych trzech modeli dla różnych progów.", label="optcrit2", digits = c(0, rep(4, 3)), align = c("l", rep("r", 3)))
+print(tab, table.placement = "H", comment=FALSE)
+```
+
+W tabelach \ref{optcrit1} i \ref{optcrit2} obserwujemy zgodne z oczekiwaniami wyniki. Dla każdego modelu i kryterium, próg mający optymalizować dane kryterium zawsze zapewnia lepsze lub takie same wyniki, co próg $\frac12$.
