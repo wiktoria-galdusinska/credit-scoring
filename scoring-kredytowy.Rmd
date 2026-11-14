@@ -429,7 +429,7 @@ plots <- lapply(cols.to.check, plot_woe)
 do.call("grid.arrange", c(plots, ncol=3))
 ```
 
-Z wykresów przedstawionych na rysunku \@ref(fig:woe-plot) stwierdzamy, że założenie o monotoniczności prawdopodobieństwa sukcesu jako funkcji zależnej od $WoE$ jest spełnione dla każdej z rozpatrywanych zmiennych objaśnianych. Możemy zatem przystąpić do konstrukcji modeli regresji logistycznej `model.0.3` oraz `model.0.1`.
+Z wykresów przedstawionych na rysunku \@ref(fig:woe-plot) stwierdzamy, że założenie o monotoniczności prawdopodobieństwa sukcesu jako funkcji zależnej od $WoE$ jest spełnione dla każdej z rozpatrywanych zmiennych objaśniających. Możemy zatem przystąpić do konstrukcji modeli regresji logistycznej `model.0.3` oraz `model.0.1`.
 ```{r iv-models-1}
 model.0.3 <- glm(formula = creditability~.,
           data = train.selection.0.3,
